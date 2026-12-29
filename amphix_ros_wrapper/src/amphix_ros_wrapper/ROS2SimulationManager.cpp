@@ -549,6 +549,11 @@ void ROS2SimulationManager::SimulationStepCompleted(Scalar timeStep)
         unsigned int propID = 0;
         unsigned int rudderID = 0;
 
+        // Only ActuatorCmd expires. Legacy joint setpoints remain latched.
+        const auto stamp = rosRobots_[i]->actuatorCmdStamp_;
+        const auto age = stamp ? nh_->get_clock()->now().nanoseconds() - stamp : 0;
+        const bool expired = age < 0 || age >= ROS2Robot::actuatorCmdTimeoutNs;
+
         while((actuator = rosRobots_[i]->robot_->GetActuator(aID++)) != nullptr)
         {
             if (actuator->GetType() == ActuatorType::LINK)
@@ -734,9 +739,9 @@ void ROS2SimulationManager::SimulationStepCompleted(Scalar timeStep)
                             if(it->second.first == ServoControlMode::VELOCITY)
                             {
                                 srv->SetControlMode(ServoControlMode::VELOCITY);
-                                srv->SetDesiredVelocity(it->second.second);
+                                srv->SetDesiredVelocity(expired ? Scalar(0) : it->second.second);
                             }
-                            else if(it->second.first == ServoControlMode::POSITION)
+                            else if(!expired && it->second.first == ServoControlMode::POSITION)
                             {
                                 srv->SetControlMode(ServoControlMode::POSITION);
                                 srv->SetDesiredPosition(it->second.second);

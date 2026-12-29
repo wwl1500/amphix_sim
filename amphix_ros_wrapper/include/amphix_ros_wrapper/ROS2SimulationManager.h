@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "rclcpp/rclcpp.hpp"
 #include "image_transport/image_transport.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -81,6 +82,8 @@ namespace amphix
 		std::vector<Scalar> propellerSetpoints_;
 		std::vector<Scalar> rudderSetpoints_;
 		std::map<std::string, std::pair<ServoControlMode, Scalar>> servoSetpoints_;
+        static constexpr int64_t actuatorCmdTimeoutNs = 300'000'000;
+        int64_t actuatorCmdStamp_ = 0;
         bool thrusterSetpointsChanged_;
         bool propellerSetpointsChanged_;
         bool rudderSetpointsChanged_;

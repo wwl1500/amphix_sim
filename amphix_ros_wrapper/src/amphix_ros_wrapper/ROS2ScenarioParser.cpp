@@ -42,6 +42,11 @@
 #include "geometry_msgs/msg/accel_with_covariance_stamped.hpp"
 #include "geometry_msgs/msg/twist_with_covariance_stamped.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#ifdef AMPHIX_HAS_ASR_SDM_MSGS
+#include "asr_sdm_control_msgs/msg/actuator_cmd.hpp"
+#include <map>
+#include <set>
+#endif
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/range.hpp"
@@ -351,7 +356,91 @@ bool ROS2ScenarioParser::ParseRobot(XMLElement* element)
             subs[robot->GetName() + "/rudders"] = nh_->create_subscription<std_msgs::msg::Float64MultiArray>(std::string(topicRudder), 10, callbackFunc);
         }
 
-        if(nServos > 0 && item->QueryStringAttribute("servos", &topicSrv) == XML_SUCCESS)
+        if(const char* topicCmd = item->Attribute("actuator_cmd"))
+        {
+            if(item->Attribute("servos") || element->FirstChildElement("ros_joint_subscriber") ||
+               element->FirstChildElement("ros_joint_group_subscriber"))
+            {
+                RCLCPP_ERROR(nh_->get_logger(), "actuator_cmd must be the only joint control input for %s", name);
+                return false;
+            }
+#ifdef AMPHIX_HAS_ASR_SDM_MSGS
+            using Command = asr_sdm_control_msgs::msg::ActuatorCmd;
+            struct UnitTargets
+            {
+                Scalar *screw1 = nullptr, *screw2 = nullptr;
+                Scalar *joint1 = nullptr, *joint2 = nullptr;
+            };
+            std::map<int, UnitTargets> bindings;
+            for(auto* actuator = element->FirstChildElement("actuator"); actuator;
+                actuator = actuator->NextSiblingElement("actuator"))
+            {
+                auto* cmd = actuator->FirstChildElement("ros_command");
+                if(!cmd) continue;
+                int id;
+                const char* actuatorName = actuator->Attribute("name");
+                auto* servo = actuatorName ? dynamic_cast<Servo*>(robot->GetActuator(nameStr + "/" + actuatorName)) : nullptr;
+                if(!servo || cmd->NextSiblingElement("ros_command") ||
+                   cmd->QueryIntAttribute("unit_id", &id) != XML_SUCCESS || id < 0)
+                {
+                    RCLCPP_ERROR(nh_->get_logger(), "Invalid ros_command on %s", actuatorName ? actuatorName : "<unnamed>");
+                    return false;
+                }
+                // Map entries stay valid as more joints are added.
+                auto& [mode, value] = ros2Robot->servoSetpoints_[servo->GetJointName()];
+                auto& unit = bindings[id];
+                const bool screw1 = cmd->Attribute("field", "screw1_vel");
+                const bool screw2 = cmd->Attribute("field", "screw2_vel");
+                if(screw1 && !unit.screw1) unit.screw1 = &value;
+                else if(screw2 && !unit.screw2) unit.screw2 = &value;
+                else if(cmd->Attribute("field", "joint1_angle") && !unit.joint1) unit.joint1 = &value;
+                else if(cmd->Attribute("field", "joint2_angle") && !unit.joint2) unit.joint2 = &value;
+                else
+                {
+                    RCLCPP_ERROR(nh_->get_logger(), "Invalid or duplicate ros_command for unit %d, actuator %s", id, actuatorName);
+                    return false;
+                }
+                mode = screw1 || screw2 ? ServoControlMode::VELOCITY : ServoControlMode::POSITION;
+                value = mode == ServoControlMode::VELOCITY ? Scalar(0) : servo->GetDesiredPosition();
+            }
+            if(bindings.empty())
+            {
+                RCLCPP_ERROR(nh_->get_logger(), "No ros_command mappings for %s", topicCmd);
+                return false;
+            }
+
+            subs[nameStr + "/actuator_cmd"] = nh_->create_subscription<Command>(topicCmd, 1,
+                [robot = ros2Robot.get(), clock = nh_->get_clock(), bindings = std::move(bindings)](const Command& msg)
+                {
+                    const auto& stamp = msg.header.stamp;
+                    if(stamp.sec < 0 || stamp.nanosec >= 1'000'000'000) return;
+                    const auto sent = rclcpp::Time(stamp).nanoseconds();
+                    const auto now = clock->now().nanoseconds();
+                    const auto last = robot->actuatorCmdStamp_;
+                    if(sent == 0 || sent > now || now - sent >= ROS2Robot::actuatorCmdTimeoutNs ||
+                       (sent <= last && last <= now)) return;
+
+                    // Validate the entire frame before updating any joint target.
+                    if(msg.units_cmd.size() != bindings.size()) return;
+                    std::set<int> seen;
+                    for(const auto& unit : msg.units_cmd)
+                        if(!bindings.count(unit.unit_id) || !seen.insert(unit.unit_id).second) return;
+
+                    for(const auto& unit : msg.units_cmd)
+                    {
+                        const auto& target = bindings.at(unit.unit_id);
+                        if(target.screw1) *target.screw1 = Scalar(unit.screw1_vel);
+                        if(target.screw2) *target.screw2 = Scalar(unit.screw2_vel);
+                        if(target.joint1) *target.joint1 = Scalar(unit.joint1_angle) / 1000;
+                        if(target.joint2) *target.joint2 = Scalar(unit.joint2_angle) / 1000;
+                    }
+                    robot->actuatorCmdStamp_ = sent;
+                });
+#else
+            RCLCPP_WARN(nh_->get_logger(), "Ignoring %s: rebuild amphix_ros_wrapper with asr_sdm_control_msgs", topicCmd);
+#endif
+        }
+        else if(nServos > 0 && item->QueryStringAttribute("servos", &topicSrv) == XML_SUCCESS)
         {
             std::function<void(const sensor_msgs::msg::JointState::SharedPtr msg)> callbackFunc =
                         std::bind(&ROS2SimulationManager::ServosCallback, sim, _1, ros2Robot.get());
